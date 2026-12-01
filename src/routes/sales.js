@@ -7,7 +7,12 @@ const PDFDocument = require('pdfkit');
 // Exact time a sale was saved, in Sri Lanka time (works whatever timezone the database uses)
 const lk = (col) => `((${col}) AT TIME ZONE current_setting('TimeZone')) AT TIME ZONE 'Asia/Colombo'`;
 const SALE_TIME = (a) => `to_char(${lk(a + '.created_at')}, 'HH12:MI:SS AM') AS sale_time`;
-const TIME_COLS = (a) => `${SALE_TIME(a)},
+const OUT_TIME = (a) => `CASE WHEN ${a}.out_at IS NULL THEN NULL
+       WHEN (${lk(a + '.out_at')})::date = (${lk(a + '.created_at')})::date
+       THEN to_char(${lk(a + '.out_at')}, 'HH12:MI:SS AM')
+       ELSE to_char(${lk(a + '.out_at')}, 'DD Mon, HH12:MI:SS AM') END AS out_time`;
+const TIME_COLS = (a) => `${SALE_TIME(a)}, ${OUT_TIME(a)},
+  to_char(${lk(a + '.out_at')}, 'DD Mon YYYY, HH12:MI:SS AM') AS out_at_text,
   to_char(${lk(a + '.created_at')}, 'DD Mon YYYY, HH12:MI:SS AM') AS recorded_at,
   CASE WHEN ${a}.updated_at > ${a}.created_at + interval '1 minute'
        THEN to_char(${lk(a + '.updated_at')}, 'DD Mon YYYY, HH12:MI:SS AM') END AS edited_at`;
@@ -82,7 +87,7 @@ router.get('/export/excel', auth, async (req, res) => {
   const effectiveBranch = userBranch || branch || null;
 
   let query = `
-    SELECT s.branch, s.sale_date, ${SALE_TIME('s')}, s.inv_no, s.acc_inv_no, s.customer_name, s.contact,
+    SELECT s.branch, s.sale_date, ${SALE_TIME('s')}, ${OUT_TIME('s')}, s.inv_no, s.acc_inv_no, s.customer_name, s.contact,
            si.item_description, si.serial_imei, si.qty,
            si.invoice_value as unit_price,
            (si.invoice_value * COALESCE(si.qty, 1)) as total_value,
@@ -107,7 +112,7 @@ router.get('/export/excel', auth, async (req, res) => {
   sheet.columns = [
     { header: 'Branch', key: 'branch', width: 10 },
     { header: 'Date', key: 'sale_date', width: 12 },
-    { header: 'Time', key: 'sale_time', width: 13 },
+    { header: 'Recorded Time', key: 'sale_time', width: 14 },
     { header: 'INV No.', key: 'inv_no', width: 12 },
     { header: 'ACC INV No.', key: 'acc_inv_no', width: 14 },
     { header: 'Customer Name', key: 'customer_name', width: 20 },
@@ -122,6 +127,7 @@ router.get('/export/excel', auth, async (req, res) => {
     { header: 'Payment Method', key: 'payment_method', width: 16 },
     { header: 'Sales Person', key: 'sales_person', width: 15 },
     { header: 'Out Status', key: 'out_status', width: 10 },
+    { header: 'Out Time', key: 'out_time', width: 20 },
     { header: 'Cashier', key: 'cashier', width: 14 },
     { header: 'Google Review', key: 'google_review', width: 14 },
     { header: 'Remarks', key: 'remarks', width: 20 },
@@ -144,7 +150,7 @@ router.get('/export/pdf', auth, async (req, res) => {
   const effectiveBranch = userBranch || branch || null;
 
   let query = `
-    SELECT s.branch, s.sale_date, ${SALE_TIME('s')}, s.customer_name, s.inv_no,
+    SELECT s.branch, s.sale_date, ${SALE_TIME('s')}, ${OUT_TIME('s')}, s.customer_name, s.inv_no,
            si.item_description, si.serial_imei, si.qty,
            si.invoice_value,
            (si.invoice_value * COALESCE(si.qty, 1)) as total_value,
@@ -170,8 +176,8 @@ router.get('/export/pdf', auth, async (req, res) => {
   doc.fontSize(14).font('Helvetica-Bold').text(title, { align: 'center' });
   doc.moveDown(0.5);
 
-  const cols = ['Branch', 'Date', 'Time', 'Customer', 'Item', 'IMEI', 'Qty', 'Unit Price', 'Total', 'Payment', 'Out'];
-  const widths = [45, 55, 50, 80, 100, 80, 25, 55, 60, 65, 35];
+  const cols = ['Branch', 'Date', 'Recorded', 'Customer', 'Item', 'IMEI', 'Qty', 'Unit Price', 'Total', 'Payment', 'Out', 'Out Time'];
+  const widths = [45, 52, 50, 78, 95, 78, 25, 55, 60, 62, 30, 70];
   let x = 30;
   const y = doc.y;
 
@@ -195,7 +201,7 @@ router.get('/export/pdf', auth, async (req, res) => {
       r.qty || 1,
       r.invoice_value ? `Rs.${Number(r.invoice_value).toLocaleString()}` : '',
       r.total_value ? `Rs.${Number(r.total_value).toLocaleString()}` : '',
-      r.payment_method, r.out_status
+      r.payment_method, r.out_status, r.out_time || ''
     ];
     doc.fontSize(6).font('Helvetica');
     values.forEach((val, i) => {
@@ -482,8 +488,9 @@ router.post('/', auth, async (req, res) => {
     const saleResult = await client.query(`
       INSERT INTO sales (branch, sale_date, inv_no, acc_inv_no, customer_name, contact,
         payment_method, sales_person, out_status, cashier, invoice_value,
-        cost, google_review, remarks, created_by)
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
+        cost, google_review, remarks, created_by, out_at)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,
+              CASE WHEN $9::varchar = 'YES' THEN NOW() END)
       RETURNING *`,
       [branch, sale_date || new Date(), inv_no, acc_inv_no, customer_name, contact,
        payment_method, sales_person, effectiveOutStatus, cashier,
@@ -540,7 +547,10 @@ router.put('/:id', auth, async (req, res) => {
     const result = await client.query(`
       UPDATE sales SET sale_date=$1, inv_no=$2, acc_inv_no=$3, customer_name=$4, contact=$5,
         payment_method=$6, sales_person=$7, out_status=$8, cashier=$9,
-        invoice_value=$10, cost=$11, google_review=$12, remarks=$13, updated_at=NOW()
+        invoice_value=$10, cost=$11, google_review=$12, remarks=$13, updated_at=NOW(),
+        out_at = CASE WHEN $8::varchar = 'YES'
+                      THEN (CASE WHEN out_status = 'YES' AND out_at IS NOT NULL THEN out_at ELSE NOW() END)
+                      ELSE NULL END
       WHERE id=$14 RETURNING *`,
       [sale_date, inv_no, acc_inv_no, customer_name, contact,
        payment_method, sales_person, effectiveOutStatus, cashier,

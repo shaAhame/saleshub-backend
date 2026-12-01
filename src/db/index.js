@@ -124,6 +124,17 @@ const initDB = async () => {
   try { await pool.query(`ALTER TABLE sales ADD COLUMN IF NOT EXISTS item_description TEXT`); } catch(e) {}
   try { await pool.query(`ALTER TABLE sales ADD COLUMN IF NOT EXISTS serial_imei VARCHAR(100)`); } catch(e) {}
 
+  // Exact time a sale was marked Out = YES
+  try {
+    await pool.query(`ALTER TABLE sales ADD COLUMN IF NOT EXISTS out_at TIMESTAMP`);
+    // Older sales already marked YES: use the time they were last changed
+    // (or the recorded time if they were saved as YES straight away)
+    await pool.query(`
+      UPDATE sales SET out_at = CASE WHEN updated_at > created_at + interval '1 minute'
+                                     THEN updated_at ELSE created_at END
+      WHERE out_status = 'YES' AND out_at IS NULL`);
+  } catch (e) { console.warn('out_at migration:', e.message); }
+
   // MIGRATION: Move old item_description + serial_imei from sales into sale_items
   const oldSales = await pool.query(`
     SELECT id, item_description, serial_imei, invoice_value, cost, supplier_name FROM sales
