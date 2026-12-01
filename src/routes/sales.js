@@ -4,6 +4,14 @@ const { auth } = require('../middleware/auth');
 const ExcelJS = require('exceljs');
 const PDFDocument = require('pdfkit');
 
+// Exact time a sale was saved, in Sri Lanka time (works whatever timezone the database uses)
+const lk = (col) => `((${col}) AT TIME ZONE current_setting('TimeZone')) AT TIME ZONE 'Asia/Colombo'`;
+const SALE_TIME = (a) => `to_char(${lk(a + '.created_at')}, 'HH12:MI:SS AM') AS sale_time`;
+const TIME_COLS = (a) => `${SALE_TIME(a)},
+  to_char(${lk(a + '.created_at')}, 'DD Mon YYYY, HH12:MI:SS AM') AS recorded_at,
+  CASE WHEN ${a}.updated_at > ${a}.created_at + interval '1 minute'
+       THEN to_char(${lk(a + '.updated_at')}, 'DD Mon YYYY, HH12:MI:SS AM') END AS edited_at`;
+
 const branchGuard = (req) => {
   if (req.user.role === 'admin') return null;
   return req.user.branch;
@@ -18,7 +26,7 @@ router.get('/', auth, async (req, res) => {
   try {
     if (imei) {
       let query = `
-        SELECT s.*, si.item_description, si.serial_imei,
+        SELECT s.*, ${TIME_COLS('s')}, si.item_description, si.serial_imei,
                si.invoice_value as item_invoice_value,
                si.cost as item_cost,
                si.supplier_name as item_supplier,
@@ -34,11 +42,11 @@ router.get('/', auth, async (req, res) => {
       return res.json(result.rows);
     }
 
-    let query = 'SELECT * FROM sales WHERE 1=1';
+    let query = `SELECT s.*, ${TIME_COLS('s')} FROM sales s WHERE 1=1`;
     const params = [];
-    if (effectiveBranch) { params.push(effectiveBranch); query += ` AND branch = $${params.length}`; }
-    if (date) { params.push(date); query += ` AND sale_date = $${params.length}`; }
-    query += ' ORDER BY sale_date DESC, id ASC';
+    if (effectiveBranch) { params.push(effectiveBranch); query += ` AND s.branch = $${params.length}`; }
+    if (date) { params.push(date); query += ` AND s.sale_date = $${params.length}`; }
+    query += ' ORDER BY s.sale_date DESC, s.created_at ASC, s.id ASC';
 
     const salesResult = await pool.query(query, params);
     const sales = salesResult.rows;
@@ -74,7 +82,7 @@ router.get('/export/excel', auth, async (req, res) => {
   const effectiveBranch = userBranch || branch || null;
 
   let query = `
-    SELECT s.branch, s.sale_date, s.inv_no, s.acc_inv_no, s.customer_name, s.contact,
+    SELECT s.branch, s.sale_date, ${SALE_TIME('s')}, s.inv_no, s.acc_inv_no, s.customer_name, s.contact,
            si.item_description, si.serial_imei, si.qty,
            si.invoice_value as unit_price,
            (si.invoice_value * COALESCE(si.qty, 1)) as total_value,
@@ -99,6 +107,7 @@ router.get('/export/excel', auth, async (req, res) => {
   sheet.columns = [
     { header: 'Branch', key: 'branch', width: 10 },
     { header: 'Date', key: 'sale_date', width: 12 },
+    { header: 'Time', key: 'sale_time', width: 13 },
     { header: 'INV No.', key: 'inv_no', width: 12 },
     { header: 'ACC INV No.', key: 'acc_inv_no', width: 14 },
     { header: 'Customer Name', key: 'customer_name', width: 20 },
@@ -135,7 +144,7 @@ router.get('/export/pdf', auth, async (req, res) => {
   const effectiveBranch = userBranch || branch || null;
 
   let query = `
-    SELECT s.branch, s.sale_date, s.customer_name, s.inv_no,
+    SELECT s.branch, s.sale_date, ${SALE_TIME('s')}, s.customer_name, s.inv_no,
            si.item_description, si.serial_imei, si.qty,
            si.invoice_value,
            (si.invoice_value * COALESCE(si.qty, 1)) as total_value,
@@ -161,8 +170,8 @@ router.get('/export/pdf', auth, async (req, res) => {
   doc.fontSize(14).font('Helvetica-Bold').text(title, { align: 'center' });
   doc.moveDown(0.5);
 
-  const cols = ['Branch', 'Date', 'Customer', 'Item', 'IMEI', 'Qty', 'Unit Price', 'Total', 'Payment', 'Out'];
-  const widths = [45, 55, 80, 100, 80, 25, 55, 60, 65, 35];
+  const cols = ['Branch', 'Date', 'Time', 'Customer', 'Item', 'IMEI', 'Qty', 'Unit Price', 'Total', 'Payment', 'Out'];
+  const widths = [45, 55, 50, 80, 100, 80, 25, 55, 60, 65, 35];
   let x = 30;
   const y = doc.y;
 
@@ -181,6 +190,7 @@ router.get('/export/pdf', auth, async (req, res) => {
     const values = [
       r.branch,
       r.sale_date ? new Date(r.sale_date).toLocaleDateString() : '',
+      r.sale_time || '',
       r.customer_name, r.item_description, r.serial_imei,
       r.qty || 1,
       r.invoice_value ? `Rs.${Number(r.invoice_value).toLocaleString()}` : '',
@@ -434,7 +444,7 @@ router.get('/supplier-report/export/pdf', auth, async (req, res) => {
 // GET single sale — MUST BE AFTER ALL NAMED ROUTES
 router.get('/:id', auth, async (req, res) => {
   try {
-    const result = await pool.query('SELECT * FROM sales WHERE id = $1', [req.params.id]);
+    const result = await pool.query(`SELECT s.*, ${TIME_COLS('s')} FROM sales s WHERE s.id = $1`, [req.params.id]);
     const sale = result.rows[0];
     if (!sale) return res.status(404).json({ error: 'Not found' });
     const userBranch = branchGuard(req);
